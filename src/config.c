@@ -2,9 +2,11 @@
  * config.c - Configuration loading and saving
  */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -22,14 +24,52 @@ const struct hyprwarp_config default_config = {
     .move_down_key = "j",
     .move_left_key = "h",
     .move_right_key = "l",
-    .click_left_key = "space",
+    .click_left_key = "q space",
     .click_middle_key = "w",
     .click_right_key = "e",
     .scroll_up_key = "bracketleft",
     .scroll_down_key = "bracketright",
-    .on_select_cmd = "hyprctl dispatch movecursor {global_x} {global_y}",
-    .on_exit_cmd = "hyprctl notify 2 3600000 \"rgb(ff0000)\" \"ON MOUSE MODE\"; hyprctl keyword cursor:inactive_timeout 0; hyprctl keyword cursor:hide_on_key_press false; hyprctl dispatch submap cursor"
+    .drag_key = "v",
+    .fine_move_key = "shift",
+    .move_step = 30,
+    .fine_move_step = 10,
+    .scroll_step = 15,
+    .on_select_cmd = "if command -v hyprctl >/dev/null 2>&1; then hyprctl notify 2 3600000 \"rgb(ff0000)\" \"ON MOUSE MODE\" >/dev/null 2>&1; elif command -v notify-send >/dev/null 2>&1; then notify-send -a hyprwarp -t 3000 \"ON MOUSE MODE\" >/dev/null 2>&1; fi",
+    .on_exit_cmd = "if command -v hyprctl >/dev/null 2>&1; then hyprctl dismissnotify >/dev/null 2>&1; elif command -v notify-send >/dev/null 2>&1; then notify-send -a hyprwarp -t 1500 \"OFF MOUSE MODE\" >/dev/null 2>&1; fi"
 };
+
+static void copy_value(char *dst, size_t size, const char *src)
+{
+    if (size == 0) return;
+    strncpy(dst, src, size - 1);
+    dst[size - 1] = '\0';
+}
+
+int config_key_matches(const char *binding, const char *key_name)
+{
+    if (!binding || !key_name || !*binding || !*key_name)
+        return 0;
+
+    size_t key_len = strlen(key_name);
+    const char *p = binding;
+
+    while (*p) {
+        while (*p && (*p == ',' || isspace((unsigned char)*p)))
+            p++;
+        if (!*p)
+            break;
+
+        const char *start = p;
+        while (*p && *p != ',' && !isspace((unsigned char)*p))
+            p++;
+
+        if ((size_t)(p - start) == key_len &&
+            strncasecmp(start, key_name, key_len) == 0)
+            return 1;
+    }
+
+    return 0;
+}
 
 int save_default_config(const char *path)
 {
@@ -48,13 +88,21 @@ int save_default_config(const char *path)
     fprintf(f, "move_down_key=%s\n", default_config.move_down_key);
     fprintf(f, "move_left_key=%s\n", default_config.move_left_key);
     fprintf(f, "move_right_key=%s\n", default_config.move_right_key);
-    fprintf(f, "# Mouse click keys\n");
+    fprintf(f, "# Mouse click keys (hold to drag)\n");
     fprintf(f, "click_left_key=%s\n", default_config.click_left_key);
     fprintf(f, "click_middle_key=%s\n", default_config.click_middle_key);
     fprintf(f, "click_right_key=%s\n", default_config.click_right_key);
     fprintf(f, "# Scroll wheel keys\n");
     fprintf(f, "scroll_up_key=%s\n", default_config.scroll_up_key);
     fprintf(f, "scroll_down_key=%s\n", default_config.scroll_down_key);
+    fprintf(f, "# Drag toggle key\n");
+    fprintf(f, "drag_key=%s\n", default_config.drag_key);
+    fprintf(f, "# Fine movement modifier (shift, ctrl, alt or super)\n");
+    fprintf(f, "fine_move_key=%s\n", default_config.fine_move_key);
+    fprintf(f, "# Movement and scroll step sizes\n");
+    fprintf(f, "move_step=%d\n", default_config.move_step);
+    fprintf(f, "fine_move_step=%d\n", default_config.fine_move_step);
+    fprintf(f, "scroll_step=%d\n", default_config.scroll_step);
     fprintf(f, "on_select_cmd=%s\n", default_config.on_select_cmd);
     fprintf(f, "on_exit_cmd=%s\n", default_config.on_exit_cmd);
     
@@ -98,9 +146,9 @@ int load_config(struct hyprwarp_config *cfg)
         char *value = eq + 1;
         
         if (strcmp(key, "hint_bgcolor") == 0) {
-            strncpy(cfg->bgcolor, value, sizeof(cfg->bgcolor) - 1);
+            copy_value(cfg->bgcolor, sizeof(cfg->bgcolor), value);
         } else if (strcmp(key, "hint_fgcolor") == 0) {
-            strncpy(cfg->fgcolor, value, sizeof(cfg->fgcolor) - 1);
+            copy_value(cfg->fgcolor, sizeof(cfg->fgcolor), value);
         } else if (strcmp(key, "hint_size") == 0) {
             cfg->hint_size = atoi(value);
             if (cfg->hint_size < 8) cfg->hint_size = 8;
@@ -110,31 +158,47 @@ int load_config(struct hyprwarp_config *cfg)
             if (cfg->hint_radius < 0) cfg->hint_radius = 0;
             if (cfg->hint_radius > 100) cfg->hint_radius = 100;
         } else if (strcmp(key, "hint_chars") == 0) {
-            strncpy(cfg->hint_chars, value, sizeof(cfg->hint_chars) - 1);
+            copy_value(cfg->hint_chars, sizeof(cfg->hint_chars), value);
         } else if (strcmp(key, "exit_key") == 0) {
-            strncpy(cfg->exit_key, value, sizeof(cfg->exit_key) - 1);
+            copy_value(cfg->exit_key, sizeof(cfg->exit_key), value);
         } else if (strcmp(key, "move_up_key") == 0) {
-            strncpy(cfg->move_up_key, value, sizeof(cfg->move_up_key) - 1);
+            copy_value(cfg->move_up_key, sizeof(cfg->move_up_key), value);
         } else if (strcmp(key, "move_down_key") == 0) {
-            strncpy(cfg->move_down_key, value, sizeof(cfg->move_down_key) - 1);
+            copy_value(cfg->move_down_key, sizeof(cfg->move_down_key), value);
         } else if (strcmp(key, "move_left_key") == 0) {
-            strncpy(cfg->move_left_key, value, sizeof(cfg->move_left_key) - 1);
+            copy_value(cfg->move_left_key, sizeof(cfg->move_left_key), value);
         } else if (strcmp(key, "move_right_key") == 0) {
-            strncpy(cfg->move_right_key, value, sizeof(cfg->move_right_key) - 1);
+            copy_value(cfg->move_right_key, sizeof(cfg->move_right_key), value);
         } else if (strcmp(key, "click_left_key") == 0) {
-            strncpy(cfg->click_left_key, value, sizeof(cfg->click_left_key) - 1);
+            copy_value(cfg->click_left_key, sizeof(cfg->click_left_key), value);
         } else if (strcmp(key, "click_middle_key") == 0) {
-            strncpy(cfg->click_middle_key, value, sizeof(cfg->click_middle_key) - 1);
+            copy_value(cfg->click_middle_key, sizeof(cfg->click_middle_key), value);
         } else if (strcmp(key, "click_right_key") == 0) {
-            strncpy(cfg->click_right_key, value, sizeof(cfg->click_right_key) - 1);
+            copy_value(cfg->click_right_key, sizeof(cfg->click_right_key), value);
         } else if (strcmp(key, "scroll_up_key") == 0) {
-            strncpy(cfg->scroll_up_key, value, sizeof(cfg->scroll_up_key) - 1);
+            copy_value(cfg->scroll_up_key, sizeof(cfg->scroll_up_key), value);
         } else if (strcmp(key, "scroll_down_key") == 0) {
-            strncpy(cfg->scroll_down_key, value, sizeof(cfg->scroll_down_key) - 1);
+            copy_value(cfg->scroll_down_key, sizeof(cfg->scroll_down_key), value);
+        } else if (strcmp(key, "drag_key") == 0) {
+            copy_value(cfg->drag_key, sizeof(cfg->drag_key), value);
+        } else if (strcmp(key, "fine_move_key") == 0) {
+            copy_value(cfg->fine_move_key, sizeof(cfg->fine_move_key), value);
+        } else if (strcmp(key, "move_step") == 0) {
+            cfg->move_step = atoi(value);
+            if (cfg->move_step < 1) cfg->move_step = 1;
+            if (cfg->move_step > 1000) cfg->move_step = 1000;
+        } else if (strcmp(key, "fine_move_step") == 0) {
+            cfg->fine_move_step = atoi(value);
+            if (cfg->fine_move_step < 1) cfg->fine_move_step = 1;
+            if (cfg->fine_move_step > 1000) cfg->fine_move_step = 1000;
+        } else if (strcmp(key, "scroll_step") == 0) {
+            cfg->scroll_step = atoi(value);
+            if (cfg->scroll_step < 1) cfg->scroll_step = 1;
+            if (cfg->scroll_step > 100) cfg->scroll_step = 100;
         } else if (strcmp(key, "on_select_cmd") == 0) {
-            strncpy(cfg->on_select_cmd, value, sizeof(cfg->on_select_cmd) - 1);
+            copy_value(cfg->on_select_cmd, sizeof(cfg->on_select_cmd), value);
         } else if (strcmp(key, "on_exit_cmd") == 0) {
-            strncpy(cfg->on_exit_cmd, value, sizeof(cfg->on_exit_cmd) - 1);
+            copy_value(cfg->on_exit_cmd, sizeof(cfg->on_exit_cmd), value);
         }
     }
     fclose(f);

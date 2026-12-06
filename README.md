@@ -2,11 +2,9 @@
 
 [中文文档](README_CN.md)
 
-Hyprwarp is a hint mode tool designed for [Hyprland](https://github.com/hyprwm/Hyprland) ([Wayland](https://wayland.freedesktop.org/)), inspired by [warpd](https://github.com/rvaiya/warpd).
+Hyprwarp is a hint mode tool for [Wayland](https://wayland.freedesktop.org/) compositors, inspired by [warpd](https://github.com/rvaiya/warpd).
 
-It overlays a grid-based hint system on the screen, allowing users to instantly pinpoint coordinates by typing short character combinations. Through configurable callback commands, it seamlessly integrates with tools like `dotool` to enable **fully keyboard-driven mouse movement, clicking, dragging, and scrolling**.
-
-> **Note**: Hyprwarp focuses on "positioning". It doesn't directly simulate input devices, but instead calls third-party tools (like `dotool`) via callback commands to perform actual mouse actions. This design decouples positioning logic from low-level simulation, making it extremely flexible and avoiding reinventing the wheel.
+It overlays a grid of hints on every output. Type a short label to warp the pointer there, then keep using the keyboard to move, click, drag and scroll. Mouse actions are injected directly through the `wlr-virtual-pointer` protocol, so Hyprwarp does **not** need `dotool`, `hyprctl` or a Hyprland submap.
 
 ## Features
 
@@ -14,12 +12,23 @@ It overlays a grid-based hint system on the screen, allowing users to instantly 
 <img src="assets/demo.gif" height="500px"/>
 </p>
 
-- **Multi-screen support**: Automatically detects and works across multiple monitors with unique screen prefix characters
-- **Grid-based hint tags**: Quickly divides the screen into positionable areas
-- **Highly customizable callback system**: Execute arbitrary shell commands after positioning with variable substitution
-- **Customizable appearance**: Configure background color (with transparency), text color, font size, and corner radius
-- **Smart key support**: Supports deduplicated custom character sets and handles special keys (like `;`, `]`, `,`)
-- **Minimal configuration**: Simple key-value configuration with automatic default config generation
+- **Built-in cursor mode**: Warp, move, click, drag and scroll through `wlr-virtual-pointer`
+- **Multi-screen support**: Automatically detects multiple outputs, each with a unique hint prefix
+- **Grid-based hint tags**: Quickly narrow down a target area
+- **Keyboard driven**: Vim-style mouse movement, with Shift for fine movement
+- **Customizable appearance**: Customize hint background color, text color, font size and corner radius
+- **Minimal configuration**: Key-value config with automatic default file generation
+- **No external services**: The core workflow no longer depends on third-party services
+- **Single instance**: A per-user runtime lock prevents conflicting Hyprwarp instances
+
+## Supported Compositors
+
+Hyprwarp requires these Wayland protocols:
+
+- `zwlr_layer_shell_v1`
+- `zwlr_virtual_pointer_manager_v1`
+
+Tested with Hyprland; Sway, River, Wayfire, labwc and other compositors implementing the same protocols should work. GNOME and KDE are not supported because they do not expose these protocols.
 
 ## Dependencies
 
@@ -27,21 +36,57 @@ It overlays a grid-based hint system on the screen, allowing users to instantly 
 - `wayland-cursor`
 - `xkbcommon`
 - `cairo`
-- `dotool` (**Recommended**: for mouse movement and click simulation)
 
-### Installing dotool (Arch Linux example)
+`notify-send` is optional. Notifications prefer `hyprctl` when it is available and fall back to `notify-send`; both commands are guarded and silently skip when unavailable.
 
-Recommended to install from source for latest features:
+## User Permissions
+
+Cursor mode reads keyboard events directly from `/dev/input/event*`. The user running Hyprwarp usually needs to join the `input` group, or configure an equivalent udev rule.
+
+### General distributions
 
 ```bash
-git clone https://git.sr.ht/~geb/dotool
-cd dotool
-./build.sh && sudo ./build.sh install  # Requires go and scdoc
-# Add user to necessary groups
-sudo usermod -aG video $USER
-sudo usermod -aG input $USER
-# Reboot for changes to take effect
+sudo usermod -aG input "$USER"
 ```
+
+Log out of the current session and log back in for the new supplementary group to take effect.
+
+### Check current user groups and device permissions
+
+```bash
+id
+# The output should include input
+
+ls -l /dev/input/event*
+# Typically root input and crw-rw----
+```
+
+If the user is already in `input` but still cannot read the devices, check the udev permissions for those devices; containers, Flatpak, or custom udev rules may override the defaults.
+
+### NixOS
+
+Declare the group in the NixOS configuration:
+
+```nix
+# Replace yourname with the actual username
+users.users.yourname.extraGroups = [ "input" ];
+```
+
+Then rebuild and log back in:
+
+```bash
+sudo nixos-rebuild switch
+```
+
+Do not rely on a runtime `usermod` as a permanent solution; it may be overwritten by a system rebuild.
+
+### udev rules
+
+If you do not want to add the user to `input`, you can create a dedicated group and use a udev rule to grant that group read access to `/dev/input/event*`. This requires maintaining your own rule; Hyprwarp only reports based on the current user's actual read access.
+
+### Security
+
+The `input` group can read all keyboards, mice, and other input devices. Treat it as a privileged group and only add trusted users.
 
 ## Building and Installation
 
@@ -58,7 +103,7 @@ sudo make install
 # Run directly
 nix run github:bluedeep/hyprwarp
 
-# Install in NixOS flake configuration
+# Install in a NixOS flake configuration
 # Add to your flake.nix inputs:
 inputs = {
   hyprwarp.url = "github:bluedeep/hyprwarp";
@@ -73,17 +118,25 @@ environment.systemPackages = [
 
 ## Usage
 
-1. Recommended to bind a keyboard shortcut in Hyprland to launch `hyprwarp` ([see configuration example below](#advanced-hyprland-configuration-example))
-2. After launching, a grid of hint tags appears on screen
-3. **Multi-screen mode**: If you have multiple monitors, each screen has a unique prefix character (first character of `hint_chars` corresponds to the first screen, and so on). Type the prefix to select a screen, then type the hint label.
-4. **Single-screen mode**: Simply type characters corresponding to tags (e.g., type `as`) to filter
-5. **Function keys**:
-   - `Backspace`: Delete last input character
-   - `ESC` (or configured `exit_key`): Exit the program
-6. **Workflow**:
-   - When input uniquely matches a tag, `on_select_cmd` is executed (typically moves mouse pointer)
-   - Program continues running, waiting for the exit key
-   - Press the exit key to trigger `on_exit_cmd` and exit
+1. Run `hyprwarp` directly or bind a key in your compositor (see the [Hyprland example](#hyprland-example)). Only one instance can run per user runtime; a second launch exits immediately.
+2. A grid of hints appears on every output.
+3. **Multi-screen mode**: The first character selects the screen, then type the two-character label. Screen prefixes are the first N unique characters of `hint_chars`.
+4. **Single-screen mode**: Type the two-character label directly.
+5. When the input uniquely matches a hint, the pointer warps there and Hyprwarp enters cursor mode.
+6. In cursor mode:
+
+   | Key | Action |
+   | :--- | :--- |
+   | `k` / `j` / `h` / `l` | Move up / down / left / right |
+   | `fine_move_key` + movement key | Fine movement (default `Shift`) |
+   | `q` / `space` | Left click; hold to keep the left button down |
+   | `w` | Middle click; hold to keep the middle button down |
+   | `e` | Right click; hold to keep the right button down |
+   | `[` / `]` | Scroll up / down |
+   | `v` | Toggle left-button drag |
+   | `Escape` | Release held buttons and exit |
+
+7. `on_select_cmd` runs after selection; `on_exit_cmd` runs when leaving cursor mode. Both are optional and default to sending a system notification.
 
 ## Configuration
 
@@ -93,88 +146,66 @@ If the file doesn't exist on first run, it will be automatically created with th
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `hint_bgcolor` | `#ff555560` | Hint background color (ARGB hex) |
-| `hint_fgcolor` | `#ffffffff` | Hint text color |
+| `hint_bgcolor` | `#ff555560` | Hint background color (`#RRGGBBAA`) |
+| `hint_fgcolor` | `#ffffffff` | Hint text color (`#RRGGBBAA`) |
 | `hint_size` | `18` | Font size in pixels (range 8-64) |
 | `hint_radius` | `25` | Corner radius as percentage of height (0-100) |
-| `hint_chars` | `asdfghjklqwertzxv` | Character set for hints (determines grid density) |
-| `exit_key` | `Escape` | Key to exit after selection (keysym name) |
-| `move_up_key` | `k` | Key to move mouse up (after hint selection) |
-| `move_down_key` | `j` | Key to move mouse down |
-| `move_left_key` | `h` | Key to move mouse left |
-| `move_right_key` | `l` | Key to move mouse right |
-| `click_left_key` | `space` | Key for left click |
-| `click_middle_key` | `w` | Key for middle click |
-| `click_right_key` | `e` | Key for right click |
-| `scroll_up_key` | `bracketleft` | Key for scroll up |
-| `scroll_down_key` | `bracketright` | Key for scroll down |
-| `on_select_cmd` | `hyprctl dispatch movecursor {global_x} {global_y}` | Command triggered when a hint is selected |
-| `on_exit_cmd` | `hyprctl notify ...` | Command triggered before final exit |
+| `hint_chars` | `asdfghjklqwertzxv` | Character set for hints; must contain at least one unique character per screen |
+| `exit_key` | `Escape` | Key to exit (keysym name) |
+| `move_up_key` | `k` | Move pointer up |
+| `move_down_key` | `j` | Move pointer down |
+| `move_left_key` | `h` | Move pointer left |
+| `move_right_key` | `l` | Move pointer right |
+| `click_left_key` | `q space` | Left button (hold to drag) |
+| `click_middle_key` | `w` | Middle button (hold to drag) |
+| `click_right_key` | `e` | Right button (hold to drag) |
+| `scroll_up_key` | `bracketleft` | Scroll up |
+| `scroll_down_key` | `bracketright` | Scroll down |
+| `drag_key` | `v` | Toggle left-button drag |
+| `fine_move_key` | `shift` | Modifier for fine movement (`shift`, `ctrl`, `alt`, `super`) |
+| `move_step` | `30` | Normal movement step in pixels |
+| `fine_move_step` | `10` | Movement step while `fine_move_key` is held |
+| `scroll_step` | `15` | Scroll wheel step |
+| `on_select_cmd` | notification command | Optional command after selecting a hint |
+| `on_exit_cmd` | notification command | Optional command when leaving cursor mode |
+
+Movement, click, scroll, drag and exit keys accept multiple keysym names separated by commas or whitespace. For example, `click_left_key=space q` makes both `space` and `q` press the left button. `fine_move_key` accepts modifier names instead (`shift`, `ctrl`, `alt`, `super`). Holding a click key requires the evdev grab; without `input` permission the fallback sends a quick click instead.
+
+The default notification commands are:
+
+```ini
+on_select_cmd=if command -v hyprctl >/dev/null 2>&1; then hyprctl notify 2 3600000 "rgb(ff0000)" "ON MOUSE MODE" >/dev/null 2>&1; elif command -v notify-send >/dev/null 2>&1; then notify-send -a hyprwarp -t 3000 "ON MOUSE MODE" >/dev/null 2>&1; fi
+on_exit_cmd=if command -v hyprctl >/dev/null 2>&1; then hyprctl dismissnotify >/dev/null 2>&1; elif command -v notify-send >/dev/null 2>&1; then notify-send -a hyprwarp -t 1500 "OFF MOUSE MODE" >/dev/null 2>&1; fi
+```
 
 ### Command Variable Substitution
 
 In `on_select_cmd` and `on_exit_cmd`, you can use these placeholders:
 
-- `{screen_w}`, `{screen_h}`: Original screen width and height
-- `{x}`, `{y}`: Absolute pixel coordinates of selected position (relative to current screen)
-- `{scale_x}`, `{scale_y}`: Normalized coordinates (0.0 to 1.0), suitable for `dotool`
-- `{global_x}`, `{global_y}`: Global pixel coordinates across all screens (unified coordinate system)
-- `{global_scale_x}`, `{global_scale_y}`: Global normalized coordinates (relative to combined screen area)
+- `{screen_w}`, `{screen_h}`: Logical size of the selected screen
+- `{x}`, `{y}`: Selected position relative to the selected screen
+- `{scale_x}`, `{scale_y}`: Selected position normalized to the selected screen (0.0 to 1.0)
+- `{global_x}`, `{global_y}`: Absolute compositor coordinates across all screens
+- `{global_scale_x}`, `{global_scale_y}`: Absolute coordinates normalized to the combined layout bounding box (0.0 to 1.0)
 
-## Advanced Hyprland Configuration Example
+`{global_scale_*}` accounts for negative layout origins. The virtual pointer uses the same layout-wide normalization internally.
 
-Add the following to your `hyprland.conf` for a complete keyboard-driven mouse experience similar to `warpd`:
+## Hyprland Example
 
 ```ini
-# Start dotool daemon
-exec-once = dotoold 
-
 $mainMod = SUPER
 
-# Recommended mouse configuration: auto-hide during operations
+# Launch hints mode
+bind = $mainMod, semicolon, exec, hyprwarp
+
+# Optional: hide the cursor while typing
 cursor {
-    hide_on_key_press = true 
-    inactive_timeout = 3     
+    hide_on_key_press = true
+    inactive_timeout = 3
 }
-
-bind = $mainMod, semicolon, exec, hyprwarp  # Super + ; to launch hyprwarp hints mode
-
-# Define cursor submap (automatically triggered by hyprwarp's on_exit_cmd)
-submap = cursor
-
-# Enter drag mode
-bind = , v, exec, echo "buttondown left" | dotoolc  # V: hold left button
-
-# Mouse movement (Vim style)
-binde = , j, exec, echo "mousemove 0 30" | dotoolc   # j: move down
-binde = , k, exec, echo "mousemove 0 -30" | dotoolc  # k: move up
-binde = , l, exec, echo "mousemove 30 0" | dotoolc   # l: move right
-binde = , h, exec, echo "mousemove -30 0" | dotoolc  # h: move left
-
-# Fine movement
-binde = SHIFT, j, exec, echo "mousemove 0 10" | dotoolc      # shift + j: slow down
-binde = SHIFT, k, exec, echo "mousemove 0 -10" | dotoolc      # shift + k: slow up
-binde = SHIFT, l, exec, echo "mousemove 10 0" | dotoolc       # shift + l: slow right
-binde = SHIFT, h, exec, echo "mousemove -10 0" | dotoolc      # shift + h: slow left
-
-# Click simulation
-bind = , space, exec, echo "click left" | dotoolc    # Space: left click
-bind = , q, exec, echo "click left" | dotoolc        # Q: left click
-bind = , w, exec, echo "click middle" | dotoolc      # W: middle click
-bind = , e, exec, echo "click right" | dotoolc       # E: right click
-
-# Scroll wheel
-bind = , bracketleft, exec, echo "wheel 20" | dotoolc   # [: scroll up
-bind = , bracketright, exec, echo "wheel -20" | dotoolc # ]: scroll down
-
-# Re-enter hyprwarp hints mode
-binde = $mainMod, semicolon, exec, echo "buttonup left" | dotoolc; hyprctl keyword cursor:inactive_timeout 3; hyprctl keyword cursor:hide_on_key_press true; hyprctl dispatch submap reset; hyprctl dismissnotify; hyprwarp  # Super + ;: reopen hints mode
-
-# Exit cursor mode
-bind = , escape, exec, echo "buttonup left" | dotoolc; hyprctl keyword cursor:inactive_timeout 3; hyprctl keyword cursor:hide_on_key_press true; hyprctl dispatch submap reset; hyprctl dismissnotify  # ESC: restore settings, exit submap, close notification
-
-submap = reset
 ```
+
+No `dotoold`, `dotoolc`, submap or `hyprctl` callback is required.
 
 ## Support
 
