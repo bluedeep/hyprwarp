@@ -1,12 +1,10 @@
-# Hyprwarp 
+# Hyprwarp
 
 [English Documentation](README.md)
 
-Hyprwarp 是一款专为 [Hyprland](https://github.com/hyprwm/Hyprland) ([Wayland](https://wayland.freedesktop.org/)) 打造的提示定位（Hint Mode）工具，灵感来源于 [warpd](https://github.com/rvaiya/warpd)。
+Hyprwarp 是一款面向 [Wayland](https://wayland.freedesktop.org/) 合成器的提示定位（Hint Mode）工具，灵感来源于 [warpd](https://github.com/rvaiya/warpd)。
 
-它通过在屏幕上覆盖一层基于网格的提示标签，让用户可以通过输入简短的字符组合，瞬间精准定位坐标。通过执行灵活的可配置回调命令，它可以与 `dotool` 等工具无缝集成，从而实现**完全由键盘驱动的鼠标移动、点击、拖拽和滚动操作**。
-
-> **注意**：Hyprwarp 核心专注于“定位”。它本身并不直接模拟输入设备，而是通过配置文件中的回调命令调用第三方工具（如 `dotool`）来完成实际的鼠标动作。这种设计解耦了定位逻辑与底层模拟，使得功能极其灵活且不重复造轮子。
+它会在屏幕上覆盖一层网格提示标签。输入简短标签即可把鼠标指针移动到目标位置，随后继续用键盘模拟鼠标的移动、点击、拖拽和滚动。
 
 ## 功能特性
 
@@ -14,12 +12,23 @@ Hyprwarp 是一款专为 [Hyprland](https://github.com/hyprwm/Hyprland) ([Waylan
 <img src="assets/demo.gif" height="500px"/>
 </p>
 
-- **多屏幕支持**：自动检测并支持多显示器，每个显示器有独特的前缀字符
-- **基于网格的提示标签**：快速将屏幕划分为可定位的区域。
-- **高度可定制的回调系统**：定位后可执行任意 Shell 命令，支持变量替换。
-- **自定义外观**：支持配置背景色（透明度）、文字颜色、字体大小及圆角。
-- **智能按键支持**：支持去重后的自定义字符集，并完美兼容特殊按键（如 `;`, `]`, `,` 等）。
-- **极简配置**：简单的键值对配置，支持自动生成默认配置文件。
+- **内置鼠标模式**：通过 `wlr-virtual-pointer` 完成定位、移动、点击、拖拽和滚动
+- **多屏幕支持**：自动检测多个屏幕，每块屏幕的hit tag有唯一前缀
+- **基于网格的提示标签**：快速缩小目标范围
+- **纯键盘操作**：Vim 风格模拟鼠标移动，支持按住 Shift 进行精细移动
+- **自定义外观**：自定义hit tag的背景色、文字颜色、字体大小和圆角
+- **极简配置**：键值对配置，首次运行时自动生成默认文件
+- **不依赖其他服务**：核心流程不再依赖三方服务
+- **单实例保护**：通过用户运行时锁避免同时运行多个实例产生冲突
+
+## 支持的合成器
+
+Hyprwarp 需要以下 Wayland 协议：
+
+- `zwlr_layer_shell_v1`
+- `zwlr_virtual_pointer_manager_v1`
+
+已在 Hyprland 上测试；Sway、River、Wayfire、labwc 等实现相同协议的合成器理论上可用。GNOME 和 KDE 不暴露这些协议，因此不支持。
 
 ## 项目依赖
 
@@ -27,20 +36,57 @@ Hyprwarp 是一款专为 [Hyprland](https://github.com/hyprwm/Hyprland) ([Waylan
 - `wayland-cursor`
 - `xkbcommon`
 - `cairo`
-- `dotool`（**推荐**：用于执行鼠标移动和点击模拟）
 
-### 安装 dotool (Arch Linux 示例)
+`notify-send` 为可选项。通知优先使用 `hyprctl`，不可用时回退到 `notify-send`；两条命令都带可用性检查，缺失时静默跳过。
 
-建议从源码安装以获取最新功能：
+## 用户权限
+
+鼠标模式需要从 `/dev/input/event*` 直接读取键盘事件。因此，运行 Hyprwarp 的用户通常需要加入 `input` 组，或配置等效的 udev 规则。
+
+### 一般发行版
+
 ```bash
-git clone https://git.sr.ht/~geb/dotool
-cd dotool
-./build.sh && sudo ./build.sh install # 需要 go 和 scdoc
-# 将用户添加到必要的用户组
-sudo usermod -aG video $USER
-sudo usermod -aG input $USER
-# 重启后生效
+sudo usermod -aG input "$USER"
 ```
+
+修改后必须退出当前登录会话并重新登录，新的附加组才会生效。
+
+### 检查当前用户组和设备权限：
+
+```bash
+id
+# 输出中应包含 input
+
+ls -l /dev/input/event*
+# 通常应看到 root input 和 crw-rw----
+```
+
+如果已经在 `input` 组但仍无法读取，请检查对应设备的 udev 权限；容器、Flatpak 或自定义 udev 规则可能覆盖默认权限。
+
+### NixOS
+
+在 NixOS 配置中声明：
+
+```nix
+# 将 yourname 替换为实际用户名
+users.users.yourname.extraGroups = [ "input" ];
+```
+
+然后重建系统并重新登录：
+
+```bash
+sudo nixos-rebuild switch
+```
+
+不要把运行时 `usermod` 当作长期方案，系统重建后可能被覆盖。
+
+### udev 规则
+
+如果不想把用户加入 `input` 组，也可以创建专用用户组，并让 udev 为 `/dev/input/event*` 授予该组读权限。该方式需要自行维护规则；Hyprwarp 只会根据当前用户的实际读取权限给出提示。
+
+### 安全说明
+
+`input` 组可以读取键盘、鼠标等所有输入设备，权限较高。只应添加可信用户。
 
 ## 构建与安装
 
@@ -72,16 +118,25 @@ environment.systemPackages = [
 
 ## 使用方法
 
-1. 建议在 Hyprland 中绑定快捷键启动 `hyprwarp`（见下文[配置示例](#hyprland-%E8%BF%9B%E9%98%B6%E9%85%8D%E7%BD%AE%E7%A4%BA%E4%BE%8B)）。
-2. 启动后，屏幕会显示提示标签网格。
-3. **多屏幕模式**：如果有多个显示器，每个屏幕会有一个唯一的前缀字符（`hint_chars` 的第一个字符对应第一个屏幕，以此类推）。先输入前缀选择屏幕，然后输入标签字符。
-4. **单屏幕模式**：直接输入标签对应的字符（如输入 `as`）进行过滤。
-5. **功能按键**：
-   - `ESC`：取消操作并退出。
-   - `Backspace`：删除上一个输入的字符。
-6. **触发逻辑**：当输入唯一匹配某个标签时：
-   - 首先执行 `on_select_cmd`（通常用于移动鼠标指针）。
-   - 随后执行 `on_exit_cmd`（通常用于切换子模式或发送通知）。
+1. 直接运行或通过绑定快捷键启动 `hyprwarp`。同一用户运行时目录只允许一个实例，重复启动会直接退出。
+2. 所有屏幕上会显示提示标签网格。
+3. **多屏幕模式**：第一个字符选择屏幕，然后输入两位标签。屏幕前缀依次取 `hint_chars` 中前 N 个不重复字符。
+4. **单屏幕模式**：直接输入两位标签。
+5. 输入唯一匹配某个标签时，鼠标指针移动到该位置，程序进入鼠标模式。
+6. 鼠标模式按键：
+
+   | 按键 | 动作 |
+   | :--- | :--- |
+   | `k` / `j` / `h` / `l` | 上 / 下 / 左 / 右移动 |
+   | `fine_move_key` + 移动键 | 精细移动（默认 `Shift`） |
+   | `q` / `space` | 左键点击；按住时保持左键按下 |
+   | `w` | 中键点击；按住时保持中键按下 |
+   | `e` | 右键点击；按住时保持右键按下 |
+   | `[` / `]` | 向上 / 向下滚动 |
+   | `v` | 切换左键拖拽模式 |
+   | `Escape` | 释放按住的按键并退出 |
+
+7. 选中标签后执行 `on_select_cmd`；离开鼠标模式时执行 `on_exit_cmd`。两者都是可选项，默认为发送系统通知。
 
 ## 配置文件
 
@@ -91,167 +146,49 @@ environment.systemPackages = [
 
 | 选项 | 默认值 | 描述 |
 | :--- | :--- | :--- |
-| `hint_bgcolor` | `#ff555560` | 标签背景色 (ARGB 十六进制) |
-| `hint_fgcolor` | `#ffffffff` | 标签文字颜色 |
-| `hint_size` | `18` | 字体大小 (像素, 范围 8-64) |
-| `hint_radius` | `25` | 圆角半径 (占高度的百分比, 0-100) |
-| `hint_chars` | `asdfghjklqwertzxv` | 标签字符集 (决定网格密度) |
-| `on_select_cmd` | `hyprctl dispatch 'hl.dsp.cursor.move({ x = {global_x}, y = {global_y} })'` | 选中标签后立即触发的命令（Hyprland ≥ 0.55 语法） |
-| `on_exit_cmd` | `hyprctl notify ...; hyprctl eval 'hl.config({ cursor = ... })'; ...` | 最终退出前触发的命令（Hyprland ≥ 0.55 语法） |
+| `hint_bgcolor` | `#ff555560` | 标签背景色（`#RRGGBBAA`） |
+| `hint_fgcolor` | `#ffffffff` | 标签文字颜色（`#RRGGBBAA`） |
+| `hint_size` | `18` | 字体大小（像素，范围 8-64） |
+| `hint_radius` | `25` | 圆角半径（占高度的百分比，0-100） |
+| `hint_chars` | `asdfghjklqwertzxv` | 标签字符集；唯一字符数至少等于屏幕数量 |
+| `exit_key` | `Escape` | 退出按键（keysym 名称） |
+| `move_up_key` | `k` | 鼠标上移 |
+| `move_down_key` | `j` | 鼠标下移 |
+| `move_left_key` | `h` | 鼠标左移 |
+| `move_right_key` | `l` | 鼠标右移 |
+| `click_left_key` | `q space` | 左键（按住可拖拽） |
+| `click_middle_key` | `w` | 中键（按住可拖拽） |
+| `click_right_key` | `e` | 右键（按住可拖拽） |
+| `scroll_up_key` | `bracketleft` | 向上滚动 |
+| `scroll_down_key` | `bracketright` | 向下滚动 |
+| `drag_key` | `v` | 切换左键拖拽 |
+| `fine_move_key` | `shift` | 精细移动修饰键（`shift`、`ctrl`、`alt`、`super`） |
+| `move_step` | `30` | 普通移动步长（像素） |
+| `fine_move_step` | `10` | 按住 `fine_move_key` 时的移动步长 |
+| `scroll_step` | `15` | 滚轮步长 |
+| `on_select_cmd` | 通知命令 | 选中标签后的可选命令 |
+| `on_exit_cmd` | 通知命令 | 离开鼠标模式时的可选命令 |
 
-<details>
-<summary>Hyprland &lt; 0.55 旧版默认值（旧的 <code>hyprctl dispatch</code> 语法）</summary>
+移动、点击、滚动、拖拽和退出键支持用逗号或空格分隔多个 keysym 名称。例如 `click_left_key=space q` 表示 `space` 和 `q` 都会按下左键。`fine_move_key` 则接受修饰键名称（`shift`、`ctrl`、`alt`、`super`）。按住点击键依赖 evdev grab；没有 `input` 权限时回退路径只发送一次快速点击。
 
-| 选项 | 默认值 |
-| :--- | :--- |
-| `on_select_cmd` | `hyprctl dispatch movecursor {global_x} {global_y}` |
-| `on_exit_cmd` | `hyprctl notify ...; hyprctl keyword cursor:inactive_timeout 0; hyprctl keyword cursor:hide_on_key_press false; hyprctl dispatch submap cursor` |
+默认通知命令为：
 
-</details>
+```ini
+on_select_cmd=if command -v hyprctl >/dev/null 2>&1; then hyprctl notify 2 3600000 "rgb(ff0000)" "ON MOUSE MODE" >/dev/null 2>&1; elif command -v notify-send >/dev/null 2>&1; then notify-send -a hyprwarp -t 3000 "ON MOUSE MODE" >/dev/null 2>&1; fi
+on_exit_cmd=if command -v hyprctl >/dev/null 2>&1; then hyprctl dismissnotify >/dev/null 2>&1; elif command -v notify-send >/dev/null 2>&1; then notify-send -a hyprwarp -t 1500 "OFF MOUSE MODE" >/dev/null 2>&1; fi
+```
 
 ### 命令变量替换
 
-在 `on_select_cmd` 和 `on_exit_cmd` 中，你可以使用以下占位符：
+在 `on_select_cmd` 和 `on_exit_cmd` 中，可以使用以下占位符：
 
-- `{screen_w}`, `{screen_h}`：屏幕原始宽高。
-- `{x}`, `{y}`：选中位置的绝对像素坐标（相对于当前屏幕）。
-- `{scale_x}`, `{scale_y}`：选中位置的归一化坐标 (0.0 到 1.0)，适合 `dotool` 使用。
-- `{global_x}`, `{global_y}`：全局像素坐标（所有屏幕的统一坐标系）。
-- `{global_scale_x}`, `{global_scale_y}`：全局归一化坐标（相对于组合屏幕区域）。
+- `{screen_w}`, `{screen_h}`：选中屏幕的逻辑宽高
+- `{x}`, `{y}`：选中位置相对当前屏幕的坐标
+- `{scale_x}`, `{scale_y}`：选中位置相对当前屏幕的归一化坐标（0.0 到 1.0）
+- `{global_x}`, `{global_y}`：跨所有屏幕的绝对合成器坐标
+- `{global_scale_x}`, `{global_scale_y}`：相对整个布局包围盒的归一化坐标（0.0 到 1.0）
 
-## Hyprland 进阶配置示例
-
-### Hyprland ≥ 0.55（Lua 模式）
-
-Hyprland 0.55 之后配置切换为 Lua 模式（`hyprland.lua`）。将以下配置加入（例如放入 `hypr.conf/mouse.lua` 模块并在 `hyprland.lua` 中 require），即可实现类似 `warpd` 的完整键盘控鼠体验：
-
-```lua
--- 鼠标相关配置, 以及键盘模拟鼠标功能
-
--- 按下键盘时隐藏鼠标; 空闲时间隐藏 (3秒)
-hl.config({
-  cursor = {
-    hide_on_key_press = true,
-    inactive_timeout = 3,
-  },
-})
-
--- 鼠标模式
--- 1. 启动 hyprwarp 进入hints模式
---    (由 hyprwarp 的 on_exit_cmd 自动触发进入 cursor 子映射)
-hl.bind("SUPER + semicolon",
-  hl.dsp.exec_cmd("hyprwarp")) -- Super + ; 启动 hyprwarp 进入hints模式
-
--- 2. 定义名为 cursor 的子模式（由 hyprwarp 的 on_exit_cmd 自动触发进入）
-hl.define_submap("cursor", function()
-  -- 进入选择/拖拽模式
-  hl.bind("v", hl.dsp.exec_cmd("echo \"buttondown left\" | dotoolc")) -- V 模拟左键持续按住
-
-  -- 移动鼠标（使用 Vim 风格按键）
-  hl.bind("j", hl.dsp.exec_cmd("echo \"mousemove 0 30\" | dotoolc"),  { repeating = true }) -- j 鼠标下移
-  hl.bind("k", hl.dsp.exec_cmd("echo \"mousemove 0 -30\" | dotoolc"), { repeating = true }) -- k 鼠标上移
-  hl.bind("l", hl.dsp.exec_cmd("echo \"mousemove 30 0\" | dotoolc"),  { repeating = true }) -- l 鼠标右移
-  hl.bind("h", hl.dsp.exec_cmd("echo \"mousemove -30 0\" | dotoolc"), { repeating = true }) -- h 鼠标左移
-
-  -- 精细移动
-  hl.bind("SHIFT + j", hl.dsp.exec_cmd("echo \"mousemove 0 10\" | dotoolc"),  { repeating = true }) -- shift + j 鼠标缓慢下移
-  hl.bind("SHIFT + k", hl.dsp.exec_cmd("echo \"mousemove 0 -10\" | dotoolc"), { repeating = true }) -- shift + k 鼠标缓慢上移
-  hl.bind("SHIFT + l", hl.dsp.exec_cmd("echo \"mousemove 10 0\" | dotoolc"),  { repeating = true }) -- shift + l 鼠标缓慢右移
-  hl.bind("SHIFT + h", hl.dsp.exec_cmd("echo \"mousemove -10 0\" | dotoolc"), { repeating = true }) -- shift + h 鼠标缓慢左移
-
-  -- 鼠标点击
-  hl.bind("space", hl.dsp.exec_cmd("echo \"click left\" | dotoolc"))   -- 空格: 左键点击
-  hl.bind("q",     hl.dsp.exec_cmd("echo \"click left\" | dotoolc"))   -- Q 键: 左键点击
-  hl.bind("w",     hl.dsp.exec_cmd("echo \"click middle\" | dotoolc")) -- W 键：中键点击
-  hl.bind("e",     hl.dsp.exec_cmd("echo \"click right\" | dotoolc"))  -- E 键：右键点击
-
-  -- 模拟滚轮
-  hl.bind("bracketleft",  hl.dsp.exec_cmd("echo \"wheel 20\" | dotoolc"))  -- [ 向上滚动
-  hl.bind("bracketright", hl.dsp.exec_cmd("echo \"wheel -20\" | dotoolc")) -- ] 向下滚动
-
-  -- 再次进入hyprwarp hints模式
-  hl.bind("SUPER + semicolon", -- Super + ; 重新打开 hints 模式
-    hl.dsp.exec_cmd(
-      "echo \"buttonup left\" | dotoolc; "
-      .. "hyprctl eval 'hl.config({ cursor = { inactive_timeout = 3, hide_on_key_press = true }})'; "
-      .. "hyprctl dispatch 'hl.dsp.submap(\"reset\")'; "
-      .. "hyprctl dismissnotify; "
-      .. "hyprwarp"
-    ),
-    { repeating = true })
-
-  -- 退出鼠标模式: esc 恢复鼠标显示设置，退出子模式，并关闭 Hyprland 通知
-  hl.bind("escape", hl.dsp.exec_cmd(
-    "echo \"buttonup left\" | dotoolc; "
-    .. "hyprctl eval 'hl.config({ cursor = { inactive_timeout = 3, hide_on_key_press = true }})'; "
-    .. "hyprctl dispatch 'hl.dsp.submap(\"reset\")'; "
-    .. "hyprctl dismissnotify"
-  ))
-end)
-```
-
-<details>
-<summary>Hyprland &lt; 0.55 旧版配置（<code>hyprland.conf</code>）</summary>
-
-```ini
-# 启动 dotool 服务端
-exec-once = dotoold 
-
-$mainMod = SUPER
-
-# 鼠标建议配置：操作时自动隐藏
-cursor {
-    hide_on_key_press = true 
-    inactive_timeout = 3     
-}
-
-bind = $mainMod, semicolon, exec, hyprwarp # Super + ; 启动 hyprwarp 进入hints模式
-
-# 定义名为 cursor 的子模式（由 hyprwarp 的 on_exit_cmd 自动触发进入）
-submap = cursor
-
-# 进入选择/拖拽模式
-bind = , v, exec, echo "buttondown left" | dotoolc  # V 模拟左键持续按住
-
-# 移动鼠标（使用 Vim 风格按键）
-binde = , j, exec, echo "mousemove 0 30" | dotoolc  # j 鼠标下移
-binde = , k, exec, echo "mousemove 0 -30" | dotoolc # k 鼠标上移
-binde = , l, exec, echo "mousemove 30 0" | dotoolc  # l 鼠标右移
-binde = , h, exec, echo "mousemove -30 0" | dotoolc # h 鼠标左移
-
-# 精细移动
-binde = SHIFT, j, exec, echo "mousemove 0 10" | dotoolc     # shift + j 鼠标缓慢下移
-binde = SHIFT, k, exec, echo "mousemove 0 -10" | dotoolc    # shift + k 鼠标缓慢上移
-binde = SHIFT, l, exec, echo "mousemove 10 0" | dotoolc     # shift + l 鼠标缓慢右移
-binde = SHIFT, h, exec, echo "mousemove -10 0" | dotoolc    # shift + h 鼠标缓慢左移
-
-# 鼠标点击
-bind = , space, exec, echo "click left" | dotoolc   # 空格: 左键点击
-bind = , q, exec, echo "click left" | dotoolc       # Q 键: 左键点击
-bind = , w, exec, echo "click middle" | dotoolc     # W 键：中键点击
-bind = , e, exec, echo "click right" | dotoolc      # E 键：右键点击
-
-# 模拟滚轮
-bind = , bracketleft, exec, echo "wheel 20" | dotoolc   # [ 向上滚动
-bind = , bracketright, exec, echo "wheel -20" | dotoolc # ] 向下滚动
-
-# 再次进入hyprwarp hints模式 
-binde = $mainMod, semicolon, exec, echo "buttonup left" | dotoolc; hyprctl keyword cursor:inactive_timeout 3; hyprctl keyword cursor:hide_on_key_press true; hyprctl dispatch submap reset; hyprctl dismissnotify; hyprwarp # Super + ; 重新打开 hints 模式
-
-# 退出鼠标模式
-bind = , escape, exec, echo "buttonup left" | dotoolc; hyprctl keyword cursor:inactive_timeout 3; hyprctl keyword cursor:hide_on_key_press true; hyprctl dispatch submap reset; hyprctl dismissnotify # esc 恢复鼠标显示设置，退出子模式，并关闭 Hyprland 通知
-
-submap = reset
-```
-
-</details>
-
-## 致谢
-
-- [Hyprland](https://github.com/hyprwm/Hyprland)
-- [warpd](https://github.com/rvaiya/warpd)
-- [dotool](https://sr.ht/~geb/dotool)
-- [LINUX DO](https://linux.do)
+`{global_scale_*}` 会正确处理负坐标布局。虚拟指针内部使用相同的全布局归一化方式。
 
 ## 支持项目
 
@@ -262,7 +199,6 @@ submap = reset
 **支付宝** | **微信**
 :---:|:---:
 ![支付宝二维码](assets/alipay-qr.png) | ![微信二维码](assets/wechat-qr.png)
-
 
 ## 许可证
 

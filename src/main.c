@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <math.h>
 #include <poll.h>
+#include <strings.h>
 
 #include <wayland-client.h>
 #include <wayland-client-protocol.h>
@@ -28,6 +29,10 @@
 #include "layer-shell.h"
 #include "xdg-output.h"
 #include "virtual-pointer.h"
+#include "config.h"
+#include "cursor.h"
+#include "evdev_input.h"
+#include "instance_lock.h"
 
 #define MAX_HINTS 1024
 #define MAX_SCREENS 8
@@ -63,6 +68,7 @@ struct wl_info {
     struct wl_shm *shm;
     struct wl_seat *seat;
     struct wl_compositor *compositor;
+    struct zwlr_virtual_pointer_manager_v1 *ptr_mgr;
     struct zwlr_virtual_pointer_v1 *ptr;
     struct zwlr_layer_shell_v1 *layer_shell;
     struct zxdg_output_manager_v1 *xdg_output_manager;
@@ -76,10 +82,13 @@ static int nr_screens = 0;
 static struct screen_info *screen = NULL;
 static struct xkb_context *xkb_ctx = NULL;
 static struct xkb_state *xkb_state = NULL;
+static struct xkb_keymap *xkb_keymap = NULL;
 static int current_screen_index = -1;
 static struct wl_pointer *pointer = NULL;
+static struct wl_keyboard *keyboard = NULL;
 static int pointer_x = 0;
 static int pointer_y = 0;
+static int pointer_screen_index = -1;
 
 /* Global surface dimensions (combined area of all screens) */
 static int global_surface_w = 0;
@@ -87,95 +96,38 @@ static int global_surface_h = 0;
 static int global_origin_x = 0;
 static int global_origin_y = 0;
 
-/* Configuration (loaded from config file) */
-static char bgcolor[16] = "#ff555560";
-static char fgcolor[16] = "#ffffffff";
-static const char *font_family = "monospace";
-static int hint_size = 18;
-static int hint_radius = 25;
-static char hint_chars[32] = "asdfghjklqwertzxv";
-static char on_select_cmd[256] = {0};
-static char on_exit_cmd[256] = {0};
+/* Configuration */
+static struct hyprwarp_config config;
+
+/* Deduplicated hint characters; the first N are also screen prefixes. */
+static char unique_chars[32] = {0};
+static int unique_len = 0;
 
 /* Hint matching state */
-static struct hint matched[MAX_HINTS];
-static size_t nr_matched = 0;
+static int match_count = 0;
+static int match_screen = -1;
+static int match_hint = -1;
 
 /* Input buffer and state */
 static char input_buf[32] = {0};
 static int layer_configured = 0;
 static int running = 1;
+static int hints_hidden = 0;
 static int selected_x = 0;
 static int selected_y = 0;
 static int selection_made = 0;
+static int evdev_warning_shown = 0;
+static int overlay_hidden_for_cursor = 0;
 
-/* ============================================================================
- * Configuration Loading
- * ============================================================================ */
+/* Virtual pointer cursor mode */
+static struct cursor_state cursor = {0};
 
-static void load_config(void)
-{
-    char config_path[512];
-    snprintf(config_path, sizeof(config_path), "%s/.config/hyprwarp/config", getenv("HOME"));
-    
-    FILE *f = fopen(config_path, "r");
-    if (!f) {
-        char dir_path[512];
-        snprintf(dir_path, sizeof(dir_path), "%s/.config/hyprwarp", getenv("HOME"));
-        mkdir(dir_path, 0755);
-        
-        f = fopen(config_path, "w");
-        if (!f) return;
-        
-        fprintf(f, "# hyprwarp config\n");
-        fprintf(f, "hint_bgcolor=#ff555560\n");
-        fprintf(f, "hint_fgcolor=#ffffffff\n");
-        fprintf(f, "hint_size=18\n");
-        fprintf(f, "hint_radius=25\n");
-        fprintf(f, "hint_chars=asdfghjklqwertzxv\n");
-        fprintf(f, "on_select_cmd=hyprctl dispatch 'hl.dsp.cursor.move({ x = {global_x}, y = {global_y} })'\n");
-        fprintf(f, "on_exit_cmd=hyprctl notify 2 3600000 \"rgb(ff0000)\" \"ON MOUSE MODE\"; hyprctl eval 'hl.config({ cursor = { inactive_timeout = 0, hide_on_key_press = false }})'; hyprctl dispatch 'hl.dsp.submap(\"cursor\")'");
-        fclose(f);
-        strncpy(on_select_cmd, "hyprctl dispatch 'hl.dsp.cursor.move({ x = {global_x}, y = {global_y} })'", sizeof(on_select_cmd) - 1);
-        strncpy(on_exit_cmd, "hyprctl notify 2 3600000 \"rgb(ff0000)\" \"ON MOUSE MODE\"; hyprctl eval 'hl.config({ cursor = { inactive_timeout = 0, hide_on_key_press = false }})'; hyprctl dispatch 'hl.dsp.submap(\"cursor\")'", sizeof(on_exit_cmd) -1);
-        return;
-    }
-    
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        if (line[0] == '#' || line[0] == '\n') continue;
-        
-        line[strcspn(line, "\n")] = 0;
-        
-        char *eq = strchr(line, '=');
-        if (!eq) continue;
-        
-        *eq = '\0';
-        char *key = line;
-        char *value = eq + 1;
-        
-        if (strcmp(key, "hint_bgcolor") == 0) {
-            strncpy(bgcolor, value, sizeof(bgcolor) - 1);
-        } else if (strcmp(key, "hint_fgcolor") == 0) {
-            strncpy(fgcolor, value, sizeof(fgcolor) - 1);
-        } else if (strcmp(key, "hint_size") == 0) {
-            hint_size = atoi(value);
-            if (hint_size < 8) hint_size = 8;
-            if (hint_size > 64) hint_size = 64;
-        } else if (strcmp(key, "hint_radius") == 0) {
-            hint_radius = atoi(value);
-            if (hint_radius < 0) hint_radius = 0;
-            if (hint_radius > 100) hint_radius = 100;
-        } else if (strcmp(key, "hint_chars") == 0) {
-            strncpy(hint_chars, value, sizeof(hint_chars) - 1);
-        } else if (strcmp(key, "on_select_cmd") == 0) {
-            strncpy(on_select_cmd, value, sizeof(on_select_cmd) - 1);
-        } else if (strcmp(key, "on_exit_cmd") == 0) {
-            strncpy(on_exit_cmd, value, sizeof(on_exit_cmd) - 1);
-        }
-    }
-    fclose(f);
-}
+/* Forward declarations */
+static void expand_cmd(const char *cmd, char *output, size_t size, int x, int y);
+static void run_command(const char *cmd, int x, int y);
+static void select_hint(int screen_idx, int hint_idx);
+static void set_input_region_empty(void);
+static int dispatch_events(void);
 
 /* ============================================================================
  * Rendering Functions
@@ -197,8 +149,8 @@ static void draw_text(cairo_t *cr, const char *s, int x, int y, int w, int h)
 {
     cairo_text_extents_t extents;
 
-    cairo_select_font_face(cr, font_family, CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, hint_size);
+    cairo_select_font_face(cr, "monospace", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, config.hint_size);
     cairo_text_extents(cr, s, &extents);
 
     cairo_move_to(cr, x + (w - extents.width) / 2, y - extents.y_bearing + (h - extents.height) / 2);
@@ -229,66 +181,43 @@ static void render_hints_for_screen(int screen_idx)
     
     /* Determine screen prefix (used for multi-screen) */
     char screen_prefix = '\0';
-    if (nr_screens > 1 && screen_idx < (int)strlen(hint_chars)) {
-        screen_prefix = hint_chars[screen_idx];
+    if (nr_screens > 1 && screen_idx < unique_len) {
+        screen_prefix = unique_chars[screen_idx];
     }
-    
+
+    /* The overlay is kept mapped for keyboard focus, but is empty in cursor mode. */
+    if (hints_hidden) {
+        goto done;
+    }
+
     /* Multi-screen with prefix input: render only matching screen */
-    if (nr_screens > 1 && strlen(input_buf) >= 1) {
-        /* Check if first input char matches current screen prefix */
-        if (input_buf[0] != screen_prefix) {
-            /* No match, clear this screen */
-            if (scr->wl_surface && scr->wl_pool) {
-                struct wl_buffer *buf = wl_shm_pool_create_buffer(scr->wl_pool, 0,
-                                                                  scr->w, scr->h,
-                                                                  scr->stride,
-                                                                  WL_SHM_FORMAT_ARGB8888);
-                if (buf) {
-                    wl_surface_attach(scr->wl_surface, buf, 0, 0);
-                    wl_surface_damage(scr->wl_surface, 0, 0, scr->w, scr->h);
-                    wl_surface_commit(scr->wl_surface);
-                    wl_buffer_destroy(buf);
-                }
-            }
-            cairo_destroy(cr);
-            cairo_surface_destroy(surface);
-            return;
-        }
+    if (nr_screens > 1 && input_buf[0] != '\0' && input_buf[0] != screen_prefix) {
+        goto done;
     }
-    
+
     /* Filter and render from current screen's hints */
-    size_t local_matched = 0;
-    int input_len = strlen(input_buf);
-    
+    int input_len = (int)strlen(input_buf);
+    const char *compare = input_buf;
+    int compare_len = input_len;
+
+    if (nr_screens > 1) {
+        /* Skip the screen prefix. One-character input means "show this screen". */
+        compare = input_buf + 1;
+        compare_len = input_len > 0 ? input_len - 1 : 0;
+    }
+
     for (size_t i = 0; i < scr->nr_hints; i++) {
         struct hint *h = &scr->hints[i];
-        
-        /* Check if matches user input */
-        int match = 0;
-        if (nr_screens > 1) {
-            /* Multi-screen: skip screen prefix then match */
-            if (input_len <= 1) {
-                match = 1;  /* Only prefix input or no input, match all */
-            } else {
-                /* Match characters after prefix */
-                if (strncmp(h->label, input_buf + 1, input_len - 1) == 0) {
-                    match = 1;
-                }
-            }
-        } else {
-            /* Single screen: direct match */
-            if (strncmp(h->label, input_buf, input_len) == 0) {
-                match = 1;
-            }
+
+        if (compare_len > 0 &&
+            strncmp(h->label, compare, (size_t)compare_len) != 0) {
+            continue;
         }
-        
-        if (!match) continue;
-        
-        local_matched++;
-        hex_to_rgba(bgcolor, &r, &g, &b, &a);
+
+        hex_to_rgba(config.bgcolor, &r, &g, &b, &a);
         cairo_set_source_rgba(cr, r/255.0, g/255.0, b/255.0, a/255.0);
         
-        int radius = h->h * hint_radius / 100;
+        int radius = h->h * config.hint_radius / 100;
         int hx= h->x;
         int hy = h->y;
         int hw = h->w;
@@ -306,7 +235,7 @@ static void render_hints_for_screen(int screen_idx)
             cairo_rectangle(cr, hx, hy, hw, hh);
             cairo_fill(cr);
         }
-        hex_to_rgba(fgcolor, &r, &g, &b, &a);
+        hex_to_rgba(config.fgcolor, &r, &g, &b, &a);
         cairo_set_source_rgba(cr, r/255.0, g/255.0, b/255.0, a/255.0);
 
         /* Build label with screen prefix */
@@ -323,6 +252,7 @@ static void render_hints_for_screen(int screen_idx)
         draw_text(cr, full_label, hx, hy, hw, hh);
     }
 
+done:
     cairo_destroy(cr);
     cairo_surface_destroy(surface);
 
@@ -350,55 +280,48 @@ static void render_hints(void)
 
 static void filter_hints(void)
 {
-    nr_matched = 0;
-    
-    int input_len = strlen(input_buf);
-    
-    /* Determine which screen's hints to filter from */
-    int filter_screen = -1;  /* -1 means all screens */
-    if (nr_screens > 1 && input_len >= 1) {
-        /* Multi-screen: first char is screen prefix */
-        for (int s = 0; s < nr_screens && s < (int)strlen(hint_chars); s++) {
-            if (input_buf[0] == hint_chars[s]) {
+    match_count = 0;
+    match_screen = -1;
+    match_hint = -1;
+
+    int input_len = (int)strlen(input_buf);
+    if (input_len == 0)
+        return;
+
+    int filter_screen = 0;
+    const char *compare = input_buf;
+    int compare_len = input_len;
+
+    if (nr_screens > 1) {
+        /* Multi-screen: first char is the screen prefix. */
+        filter_screen = -1;
+        for (int s = 0; s < nr_screens && s < unique_len; s++) {
+            if (input_buf[0] == unique_chars[s]) {
                 filter_screen = s;
                 break;
             }
         }
-    } else if (nr_screens == 1) {
-        filter_screen = 0;
+        if (filter_screen < 0)
+            return;
+
+        compare = input_buf + 1;
+        compare_len = input_len - 1;
     }
-    
-    /* Filter from corresponding screen's hints */
-    if (filter_screen >= 0) {
-        /* Filter from specified screen's hints */
-        struct screen_info *scr = &screens[filter_screen];
-        for (size_t i = 0; i < scr->nr_hints; i++) {
-            const char *label = scr->hints[i].label;
-            int label_len = (int)strlen(label);
-            
-            /* Multi-screen: skip first char (screen prefix), match from second char */
-            int compare_len = input_len;
-            const char *compare_start = input_buf;
-            
-            if (nr_screens > 1) {
-                compare_len = input_len - 1;
-                compare_start = input_buf + 1;
-            }
-            
-            if (label_len >= compare_len && compare_len >= 0) {
-                if (strncmp(label, compare_start, compare_len) == 0) {
-                    matched[nr_matched++] = scr->hints[i];
-                }
-            }
+
+    struct screen_info *scr = &screens[filter_screen];
+    for (size_t i = 0; i < scr->nr_hints; i++) {
+        if (compare_len > 0 &&
+            strncmp(scr->hints[i].label, compare, (size_t)compare_len) != 0) {
+            continue;
         }
-    } else {
-        /* No screen prefix input, show all hints from all screens */
-        for (int s = 0; s < nr_screens; s++) {
-            struct screen_info *scr = &screens[s];
-            for (size_t i = 0; i < scr->nr_hints; i++) {
-                matched[nr_matched++] = scr->hints[i];
-            }
-        }
+
+        match_count++;
+        match_screen = filter_screen;
+        match_hint = (int)i;
+
+        /* More than one match can never be selected; stop early. */
+        if (match_count > 1)
+            return;
     }
 }
 
@@ -406,30 +329,38 @@ static void filter_hints(void)
  * Hint Generation
  * ============================================================================ */
 
-static void generate_hints(void)
+static void build_unique_chars(void)
 {
-    char unique_chars[32] = {0};
-    int unique_len = 0;
-    
-    for (int i = 0; i < (int)strlen(hint_chars); i++) {
+    memset(unique_chars, 0, sizeof(unique_chars));
+    unique_len = 0;
+
+    for (int i = 0; i < (int)strlen(config.hint_chars); i++) {
         int found = 0;
         for (int j = 0; j < unique_len; j++) {
-            if (hint_chars[i] == unique_chars[j]) {
+            if (config.hint_chars[i] == unique_chars[j]) {
                 found = 1;
                 break;
             }
         }
-        if (!found) {
-            unique_chars[unique_len++] = hint_chars[i];
-        }
+        if (!found)
+            unique_chars[unique_len++] = config.hint_chars[i];
     }
-    
+}
+
+static void generate_hints(void)
+{
+    if (unique_len == 0)
+        build_unique_chars();
+
+    if (unique_len == 0)
+        return;
+
     int nr = unique_len;
     int nc = unique_len;
 
     /* Multi-screen uses 3-char labels, need wider hint */
-    int hint_w = hint_size * (nr_screens > 1 ? 3 : 2);
-    int hint_h = (int)(hint_size * 1.5);
+    int hint_w = config.hint_size * (nr_screens > 1 ? 3 : 2);
+    int hint_h = (int)(config.hint_size * 1.5);
 
     /* Generate hints for each screen */
     for (int s = 0; s < nr_screens; s++) {
@@ -602,18 +533,17 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
     }
     
     if (found_screen < 0) return;
-    
+
+    pointer_screen_index = found_screen;
     pointer_x = wl_fixed_to_int(sx);
     pointer_y = wl_fixed_to_int(sy);
-    
-    if (pointer_x < -10000 || pointer_x > 10000 || 
-        pointer_y < -10000 || pointer_y > 10000) return;
 }
 
 static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
                                  uint32_t serial, struct wl_surface *wl_surface)
 {
     (void)data; (void)wl_pointer; (void)serial; (void)wl_surface;
+    pointer_screen_index = -1;
 }
 
 static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
@@ -622,10 +552,16 @@ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
     (void)data; (void)wl_pointer; (void)time;
     pointer_x = wl_fixed_to_int(sx);
     pointer_y = wl_fixed_to_int(sy);
-    
+
+    /* Pointer coordinates are surface-local; translate them to layout space. */
+    if (pointer_screen_index < 0 || pointer_screen_index >= nr_screens)
+        return;
+
+    int global_x = screens[pointer_screen_index].x + pointer_x;
+    int global_y = screens[pointer_screen_index].y + pointer_y;
     for (int i = 0; i < nr_screens; i++) {
-        if (pointer_x >= screens[i].x && pointer_x < screens[i].x + screens[i].w &&
-            pointer_y >= screens[i].y && pointer_y < screens[i].y + screens[i].h) {
+        if (global_x >= screens[i].x && global_x < screens[i].x + screens[i].w &&
+            global_y >= screens[i].y && global_y < screens[i].y + screens[i].h) {
             if (current_screen_index != i) {
                 current_screen_index = i;
                 screen = &screens[i];
@@ -694,7 +630,9 @@ static void global_handler(void *data, struct wl_registry *registry,
     } else if (strcmp(interface, wl_shm_interface.name) == 0) {
         wl->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
-        wl->seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
+        /* seat v4 provides wl_keyboard.repeat_info */
+        uint32_t bind_version = version < 4 ? version : 4;
+        wl->seat = wl_registry_bind(registry, name, &wl_seat_interface, bind_version);
     } else if (strcmp(interface, wl_output_interface.name) == 0) {
         /* Add new screen to array */
         if (nr_screens < MAX_SCREENS) {
@@ -710,8 +648,11 @@ static void global_handler(void *data, struct wl_registry *registry,
         wl->layer_shell = wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 1);
     } else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
         wl->xdg_output_manager = wl_registry_bind(registry, name, &zxdg_output_manager_v1_interface, 1);
-    } else if (strcmp(interface, zwlr_virtual_pointer_v1_interface.name) == 0) {
-        wl->ptr = wl_registry_bind(registry, name, &zwlr_virtual_pointer_v1_interface, 1);
+    } else if (strcmp(interface, zwlr_virtual_pointer_manager_v1_interface.name) == 0) {
+        uint32_t bind_version = version < 2 ? version : 2;
+        wl->ptr_mgr = wl_registry_bind(registry, name,
+                                       &zwlr_virtual_pointer_manager_v1_interface,
+                                       bind_version);
     }
 }
 
@@ -728,20 +669,29 @@ static void keyboard_handle_keymap(void *data, struct wl_keyboard *keyboard,
                                    uint32_t format, int fd, uint32_t size)
 {
     (void)data; (void)keyboard;
-    if (format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
-        char *keymap_str = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (keymap_str != MAP_FAILED) {
-            struct xkb_keymap *keymap = xkb_keymap_new_from_string(xkb_ctx, keymap_str,
-                                                            XKB_KEYMAP_FORMAT_TEXT_V1,
-                                                            XKB_KEYMAP_COMPILE_NO_FLAGS);
-            if (keymap) {
-                xkb_state = xkb_state_new(keymap);
-                xkb_keymap_unref(keymap);
-            }
-            munmap(keymap_str, size);
-        }
+
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
         close(fd);
+        return;
     }
+
+    char *keymap_str = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (keymap_str != MAP_FAILED) {
+        struct xkb_keymap *keymap = xkb_keymap_new_from_string(xkb_ctx, keymap_str,
+                                                        XKB_KEYMAP_FORMAT_TEXT_V1,
+                                                        XKB_KEYMAP_COMPILE_NO_FLAGS);
+        if (keymap) {
+            if (xkb_state)
+                xkb_state_unref(xkb_state);
+            if (xkb_keymap)
+                xkb_keymap_unref(xkb_keymap);
+            xkb_keymap = keymap;
+            xkb_state = xkb_state_new(keymap);
+            evdev_input_set_keymap(xkb_keymap);
+        }
+        munmap(keymap_str, size);
+    }
+    close(fd);
 }
 
 static void keyboard_handle_enter(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface, struct wl_array *keys) {
@@ -751,108 +701,256 @@ static void keyboard_handle_enter(void *data, struct wl_keyboard *keyboard, uint
             if (current_screen_index != i) {
                 current_screen_index = i;
                 screen = &screens[i];
-                generate_hints();
-                render_hints();
+                if (!cursor_is_active(&cursor)) {
+                    generate_hints();
+                    render_hints();
+                }
             }
             break;
         }
     }
 }
+
 static void keyboard_handle_leave(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface) {
     (void)data; (void)keyboard; (void)serial; (void)surface;
 }
+
+static uint32_t current_modifier_mask(void)
+{
+    uint32_t mods = 0;
+    if (!xkb_state)
+        return 0;
+
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_SHIFT,
+                                     XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= EVDEV_MOD_SHIFT;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_CTRL,
+                                     XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= EVDEV_MOD_CTRL;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_ALT,
+                                     XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= EVDEV_MOD_ALT;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_LOGO,
+                                     XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= EVDEV_MOD_SUPER;
+    return mods;
+}
+
+static int fine_modifier_active(uint32_t mods)
+{
+    if (config_key_matches(config.fine_move_key, "shift") &&
+        (mods & EVDEV_MOD_SHIFT))
+        return 1;
+    if ((config_key_matches(config.fine_move_key, "ctrl") ||
+         config_key_matches(config.fine_move_key, "control")) &&
+        (mods & EVDEV_MOD_CTRL))
+        return 1;
+    if ((config_key_matches(config.fine_move_key, "alt") ||
+         config_key_matches(config.fine_move_key, "mod1")) &&
+        (mods & EVDEV_MOD_ALT))
+        return 1;
+    if ((config_key_matches(config.fine_move_key, "super") ||
+         config_key_matches(config.fine_move_key, "logo") ||
+         config_key_matches(config.fine_move_key, "mod4")) &&
+        (mods & EVDEV_MOD_SUPER))
+        return 1;
+    return 0;
+}
+
+static void update_cursor_fine(uint32_t mods)
+{
+    cursor_set_fine(&cursor, fine_modifier_active(mods));
+}
+
 static void keyboard_handle_modifiers(void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group) {
-    (void)data; (void)keyboard; (void)serial; (void)mods_depressed; (void)mods_latched; (void)mods_locked; (void)group;
+    (void)data; (void)keyboard; (void)serial;
+
+    if (!xkb_state)
+        return;
+
+    xkb_state_update_mask(xkb_state, mods_depressed, mods_latched,
+                          mods_locked, 0, 0, group);
+    update_cursor_fine(current_modifier_mask());
+}
+
+static void keyboard_handle_repeat_info(void *data, struct wl_keyboard *keyboard,
+                                       int32_t rate, int32_t delay)
+{
+    (void)data; (void)keyboard;
+    cursor_set_repeat(&cursor, rate, delay);
+}
+
+/* An exclusive-keyboard layer surface prevents the compositor from activating
+ * the window under the pointer on click. Temporarily unmap the overlays before
+ * injecting a click so focus can move, then map them again to keep cursor-mode
+ * keys working. Remapping needs a fresh configure before attaching a buffer. */
+static int overlay_resume_pending;
+
+static void suspend_overlay(void)
+{
+    overlay_resume_pending = 0;
+    for (int i = 0; i < nr_screens; i++) {
+        if (!screens[i].wl_surface)
+            continue;
+        screens[i].configured = 0;
+        wl_surface_attach(screens[i].wl_surface, NULL, 0, 0);
+        wl_surface_commit(screens[i].wl_surface);
+    }
+    if (wl.dpy)
+        wl_display_flush(wl.dpy);
+}
+
+static void resume_overlay(void)
+{
+    overlay_resume_pending = 1;
+    for (int i = 0; i < nr_screens; i++) {
+        if (!screens[i].wl_surface)
+            continue;
+        /* Commit without a buffer to request a new configure event. */
+        wl_surface_commit(screens[i].wl_surface);
+    }
+    if (wl.dpy)
+        wl_display_flush(wl.dpy);
+}
+
+static int is_click_action(const char *name)
+{
+    return cursor_key_is_button(&cursor, name);
+}
+
+static void exit_cursor_mode(void)
+{
+    cursor_deactivate(&cursor);
+    evdev_input_ungrab();
+    if (wl.dpy)
+        wl_display_flush(wl.dpy);
+    if (selection_made)
+        run_command(config.on_exit_cmd, selected_x, selected_y);
+    running = 0;
+}
+
+static void handle_cursor_key(const char *name, int pressed, uint32_t time)
+{
+    if (pressed && config_key_matches(config.exit_key, name)) {
+        exit_cursor_mode();
+        return;
+    }
+
+    if (!cursor_is_active(&cursor))
+        return;
+
+    int button = is_click_action(name);
+    int was_down = cursor_has_button_down(&cursor);
+    /* With evdev owning the keyboard the overlay is already unmapped. Without
+     * it, keep the overlay unmapped until the last button is released so a
+     * held button can drag without the layer surface stealing pointer focus. */
+    int manage_overlay = !overlay_hidden_for_cursor && !evdev_input_is_grabbed();
+    int suspended = 0;
+
+    if (manage_overlay && button && !was_down) {
+        suspend_overlay();
+        suspended = 1;
+    }
+
+    cursor_handle_key(&cursor, name, pressed, time);
+
+    if (manage_overlay && button) {
+        if (wl.dpy)
+            wl_display_flush(wl.dpy);
+        if (!cursor_has_button_down(&cursor) && (suspended || was_down))
+            resume_overlay();
+    }
+}
+
+static void evdev_key_handler(const char *name, int pressed, uint32_t mods,
+                              uint32_t time, void *data)
+{
+    (void)data;
+    update_cursor_fine(mods);
+    handle_cursor_key(name, pressed, time);
 }
 
 static void keyboard_handle_key(void *data, struct wl_keyboard *keyboard,
                                 uint32_t serial, uint32_t time, uint32_t key, uint32_t state)
 {
-    (void)data; (void)keyboard; (void)serial; (void)time;
-    if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
-        return;
+    (void)data; (void)keyboard; (void)serial;
 
     if (!xkb_state) {
-        if (key == 1) { running = 0; }
-        else if (key == 14) {
-            size_t len = strlen(input_buf);
-            if (len > 0) input_buf[len - 1] = 0;
-            filter_hints();
-            render_hints();
-        } else if (key >= 16 && key <= 25) {
-            char c = 'a' + (key - 16);
-            size_t len = strlen(input_buf);
-            if (len < sizeof(input_buf) - 1) {
-                input_buf[len] = c;
-                input_buf[len + 1] = '\0';
-                filter_hints();
-
-if (nr_matched == 1) {
-                    selected_x = matched[0].x + matched[0].w / 2;
-                    selected_y = matched[0].y + matched[0].h / 2;
-                    selection_made = 1;
-                    running = 0;
-                } else if (nr_matched == 0) {
-                    size_t len = strlen(input_buf);
-                    if (len > 0) input_buf[len - 1] = 0;
-                    filter_hints();
-                }
-                render_hints();
-            }
-        }
+        if (state == WL_KEYBOARD_KEY_STATE_PRESSED && key == 1)
+            running = 0;
         return;
     }
+
+    /* While evdev owns the keyboards, Wayland key events are duplicates. */
+    if (evdev_input_is_grabbed())
+        return;
 
     xkb_keycode_t keycode = key + 8;
     xkb_keysym_t keysym = xkb_state_key_get_one_sym(xkb_state, keycode);
-    char name[64];
-    xkb_keysym_get_name(keysym, name, sizeof(name));
+    if (keysym == XKB_KEY_NoSymbol)
+        return;
 
-    if (strcmp(name, "Escape") == 0) {
-        running = 0;
-    } else if (strcmp(name, "BackSpace") == 0) {
+    /* Config keys are matched against the unshifted keysym. */
+    xkb_keysym_t binding_sym = xkb_keysym_to_lower(keysym);
+    char name[64];
+    xkb_keysym_get_name(binding_sym, name, sizeof(name));
+
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        handle_cursor_key(name, 0, time);
+        return;
+    }
+
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
+        return;
+
+    if (cursor_is_active(&cursor)) {
+        handle_cursor_key(name, 1, time);
+        return;
+    }
+
+    if (config_key_matches(config.exit_key, name)) {
+        exit_cursor_mode();
+        return;
+    }
+
+    if (strcasecmp(name, "BackSpace") == 0) {
         size_t len = strlen(input_buf);
-        if (len > 0) input_buf[len - 1] = 0;
+        if (len > 0)
+            input_buf[len - 1] = '\0';
         filter_hints();
         render_hints();
-    } else {
-        char utf8[8] = {0};
-        int utf8_len = xkb_keysym_to_utf8(keysym, utf8, sizeof(utf8));
-        if (utf8_len > 0 && strlen(input_buf) < sizeof(input_buf) - 1) {
-            if (strchr(hint_chars, utf8[0]) != NULL) {
-                size_t len = strlen(input_buf);
-                input_buf[len] = utf8[0];
-                input_buf[len + 1] = '\0';
-                
-                /* Multi-screen: first input determines current screen */
-                if (nr_screens > 1 && strlen(input_buf) == 1) {
-                    for (int s = 0; s < nr_screens && s < (int)strlen(hint_chars); s++) {
-                        if (input_buf[0] == hint_chars[s]) {
-                            current_screen_index = s;
-                            screen = &screens[s];
-                            break;
-                        }
-                    }
-                    generate_hints();
-                }
-                
-                filter_hints();
-
-                if (nr_matched == 1) {
-                    selected_x = matched[0].x + matched[0].w / 2;
-                    selected_y = matched[0].y + matched[0].h / 2;
-                    /* Coordinates are relative to current screen, no offset needed */
-                    selection_made = 1;
-                    running = 0;
-                } else if (nr_matched == 0) {
-                    size_t len = strlen(input_buf);
-                    if (len > 0) input_buf[len - 1] = 0;
-                    filter_hints();
-                }
-                render_hints();
-            }
-        }
+        return;
     }
+
+    char utf8[8] = {0};
+    int utf8_len = xkb_keysym_to_utf8(keysym, utf8, sizeof(utf8));
+    if (utf8_len <= 0)
+        return;
+
+    if (strchr(config.hint_chars, utf8[0]) == NULL)
+        return;
+
+    size_t len = strlen(input_buf);
+    if (len >= sizeof(input_buf) - 1)
+        return;
+
+    input_buf[len] = utf8[0];
+    input_buf[len + 1] = '\0';
+
+    filter_hints();
+
+    if (match_count == 1) {
+        select_hint(match_screen, match_hint);
+        return;
+    }
+
+    if (match_count == 0) {
+        /* The character did not extend any label; drop it again. */
+        input_buf[len] = '\0';
+        filter_hints();
+    }
+
+    render_hints();
 }
 
 static const struct wl_keyboard_listener keyboard_listener = {
@@ -861,6 +959,7 @@ static const struct wl_keyboard_listener keyboard_listener = {
     .leave = keyboard_handle_leave,
     .key = keyboard_handle_key,
     .modifiers = keyboard_handle_modifiers,
+    .repeat_info = keyboard_handle_repeat_info,
 };
 
 /* ============================================================================
@@ -886,6 +985,12 @@ static void layer_surface_handle_configure(void *data, struct zwlr_layer_surface
     
     if (all_configured) {
         layer_configured = 1;
+        if (overlay_resume_pending) {
+            overlay_resume_pending = 0;
+            render_hints();
+            if (wl.dpy)
+                wl_display_flush(wl.dpy);
+        }
     }
 }
 
@@ -926,13 +1031,34 @@ static int create_layer_surfaces(void)
                                          ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
         zwlr_layer_surface_v1_set_exclusive_zone(screens[i].layer_surface, -1);
         zwlr_layer_surface_v1_set_keyboard_interactivity(screens[i].layer_surface, 
-                                                         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+                                                         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
         zwlr_layer_surface_v1_add_listener(screens[i].layer_surface, &layer_surface_listener, &screens[i]);
 
         wl_surface_commit(screens[i].wl_surface);
     }
     
     return 0;
+}
+
+/* Let pointer events pass through to the application below the overlay while
+ * keeping the layer surface mapped so it retains keyboard focus. */
+static void set_input_region_empty(void)
+{
+    if (!wl.compositor)
+        return;
+
+    for (int i = 0; i < nr_screens; i++) {
+        if (!screens[i].wl_surface)
+            continue;
+
+        struct wl_region *region = wl_compositor_create_region(wl.compositor);
+        if (!region)
+            continue;
+
+        wl_surface_set_input_region(screens[i].wl_surface, region);
+        wl_region_destroy(region);
+        wl_surface_commit(screens[i].wl_surface);
+    }
 }
 
 /* ============================================================================
@@ -962,57 +1088,114 @@ static void replace_str(char *str, size_t size, const char *old, const char *rep
 
 static void expand_cmd(const char *cmd, char *output, size_t size, int x, int y)
 {
+    if (!screen || size == 0) {
+        if (size > 0) output[0] = '\0';
+        return;
+    }
+
     snprintf(output, size, "%s", cmd);
-    
+
     char buf[64];
-    
+
     snprintf(buf, sizeof(buf), "%d", screen->w);
     replace_str(output, size, "{screen_w}", buf);
-    
+
     snprintf(buf, sizeof(buf), "%d", screen->h);
     replace_str(output, size, "{screen_h}", buf);
 
     snprintf(buf, sizeof(buf), "%d", x);
     replace_str(output, size, "{x}", buf);
-    
+
     snprintf(buf, sizeof(buf), "%d", y);
     replace_str(output, size, "{y}", buf);
-    
-    snprintf(buf, sizeof(buf), "%.3f", (double)x / screen->w);
-    replace_str(output, size, "{scale_x}", buf);
-    
-    snprintf(buf, sizeof(buf), "%.3f", (double)y / screen->h);
-    replace_str(output, size, "{scale_y}", buf);
-    
+
+    if (screen->w > 0) {
+        snprintf(buf, sizeof(buf), "%.3f", (double)x / screen->w);
+        replace_str(output, size, "{scale_x}", buf);
+    }
+    if (screen->h > 0) {
+        snprintf(buf, sizeof(buf), "%.3f", (double)y / screen->h);
+        replace_str(output, size, "{scale_y}", buf);
+    }
+
+    /* Absolute compositor coordinates and layout-relative normalized values. */
     int global_x = screen->x + x;
     int global_y = screen->y + y;
     snprintf(buf, sizeof(buf), "%d", global_x);
     replace_str(output, size, "{global_x}", buf);
-    
+
     snprintf(buf, sizeof(buf), "%d", global_y);
     replace_str(output, size, "{global_y}", buf);
-    
-    snprintf(buf, sizeof(buf), "%.3f", (double)global_x / global_surface_w);
-    replace_str(output, size, "{global_scale_x}", buf);
-    
-    snprintf(buf, sizeof(buf), "%.3f", (double)global_y / global_surface_h);
-    replace_str(output, size, "{global_scale_y}", buf);
+
+    if (global_surface_w > 0) {
+        snprintf(buf, sizeof(buf), "%.3f",
+                 (double)(global_x - global_origin_x) / global_surface_w);
+        replace_str(output, size, "{global_scale_x}", buf);
+    }
+    if (global_surface_h > 0) {
+        snprintf(buf, sizeof(buf), "%.3f",
+                 (double)(global_y - global_origin_y) / global_surface_h);
+        replace_str(output, size, "{global_scale_y}", buf);
+    }
 }
 
-static void move_mouse(int x, int y)
+static void run_command(const char *cmd, int x, int y)
 {
-    if (wl.ptr) {
-        zwlr_virtual_pointer_v1_motion_absolute(wl.ptr, 0, 
-            (uint32_t)x, (uint32_t)y, 
-            (uint32_t)screen->w, (uint32_t)screen->h);
-        zwlr_virtual_pointer_v1_frame(wl.ptr);
-    } else if (on_select_cmd[0] != '\0') {
-        char cmd[512];
-        expand_cmd(on_select_cmd, cmd, sizeof(cmd), x, y);
-        int __attribute__((unused)) _res = system(cmd);
-    } else {
-        fprintf(stderr, "Error: on_select_cmd not set\n");
+    if (!cmd || cmd[0] == '\0')
+        return;
+
+    char expanded[512];
+    expand_cmd(cmd, expanded, sizeof(expanded), x, y);
+    int __attribute__((unused)) _res = system(expanded);
+}
+
+static void select_hint(int screen_idx, int hint_idx)
+{
+    if (screen_idx < 0 || screen_idx >= nr_screens)
+        return;
+
+    struct screen_info *scr = &screens[screen_idx];
+    if (hint_idx < 0 || (size_t)hint_idx >= scr->nr_hints)
+        return;
+
+    struct hint *h = &scr->hints[hint_idx];
+    selected_x = h->x + h->w / 2;
+    selected_y = h->y + h->h / 2;
+    selection_made = 1;
+    screen = scr;
+    current_screen_index = screen_idx;
+
+    /* Hide the hints and stop intercepting pointer events. If evdev grabs the
+     * keyboard the surfaces are unmapped below; otherwise they stay mapped to
+     * keep the Wayland keyboard fallback working. */
+    hints_hidden = 1;
+    set_input_region_empty();
+    render_hints();
+
+    cursor_set_screen(&cursor, scr->x, scr->y, scr->w, scr->h);
+    update_cursor_fine(current_modifier_mask());
+    cursor_activate(&cursor, selected_x, selected_y);
+
+    /* Popup menus can grab the compositor keyboard focus. Reading the real
+     * keyboard devices keeps cursor-mode keys working while a menu is open. */
+    if (evdev_input_grab() == 0) {
+        /* Keyboard input no longer needs the layer surface. Unmapping it lets
+         * the virtual pointer deliver held-button drags straight to the window
+         * below without racing a remap. */
+        cursor_set_hold_buttons(&cursor, 1);
+        overlay_hidden_for_cursor = 1;
+        suspend_overlay();
+    } else if (!evdev_warning_shown) {
+        fprintf(stderr,
+                "Warning: cannot grab keyboard devices; popup menus may steal "
+                "cursor keys (add your user to the 'input' group)\n");
+        evdev_warning_shown = 1;
     }
+
+    /* Make the warp visible before an optional blocking hook runs. */
+    if (wl.dpy)
+        wl_display_flush(wl.dpy);
+    run_command(config.on_select_cmd, selected_x, selected_y);
 }
 
 /* ============================================================================
@@ -1036,15 +1219,26 @@ static void print_help(const char *prog_name)
     printf("  -v, --version  Show version information and exit\n");
     printf("\n");
     printf("After launching, a grid of hint tags appears on screen.\n");
-    printf("Type characters to filter hints. Press ESC to cancel.\n");
+    printf("Only one instance can run at a time.\n");
+    printf("Type characters to filter hints. When a hint is uniquely matched,\n");
+    printf("the pointer warps there and hyprwarp enters cursor mode.\n");
+    printf("Cursor mode: k/j/h/l move, fine_move_key+k/j/h/l move finely,\n");
+    printf("q/space/w/e click, [ ] scroll, v toggle drag, Escape exit.\n");
+    printf("Cursor mode reads /dev/input/event*; if read permission is missing,\n");
+    printf("startup prints a warning and the command to add the user to 'input'.\n");
     printf("\n");
     printf("Multi-screen: First character selects the screen (from hint_chars).\n");
     printf("\n");
+    printf("Requires a compositor implementing wlr-layer-shell and\n");
+    printf("wlr-virtual-pointer (Hyprland, Sway, River, Wayfire, labwc, ...).\n");
+    printf("\n");
     printf("Configuration file: ~/.config/hyprwarp/config\n");
     printf("\n");
-    printf("Callback commands (in config):\n");
-    printf("  on_select_cmd - executed when a hint is selected\n");
-    printf("  on_exit_cmd   - executed before program exits\n");
+    printf("Config options:\n");
+    printf("  hint_bgcolor, hint_fgcolor, hint_size, hint_radius, hint_chars\n");
+    printf("  exit_key             - key to exit (default: Escape)\n");
+    printf("  on_select_cmd        - optional command after hint selection\n");
+    printf("  on_exit_cmd          - optional command when leaving cursor mode\n");
     printf("\n");
     printf("Available placeholders:\n");
     printf("  {screen_w}, {screen_h}   - screen dimensions\n");
@@ -1054,6 +1248,67 @@ static void print_help(const char *prog_name)
     printf("  {global_scale_x/y}       - global normalized coordinates\n");
     printf("\n");
     printf("Project page: https://github.com/bluedeep/hyprwarp\n");
+}
+
+static int dispatch_events(void)
+{
+    while (wl_display_prepare_read(wl.dpy) != 0) {
+        if (wl_display_dispatch_pending(wl.dpy) < 0)
+            return 0;
+    }
+
+    if (wl_display_flush(wl.dpy) < 0 && errno != EAGAIN)
+        return 0;
+
+    struct pollfd fds[2 + EVDEV_MAX_DEVICES];
+    int evdev_count = evdev_input_fd_count();
+    if (evdev_count > EVDEV_MAX_DEVICES)
+        evdev_count = EVDEV_MAX_DEVICES;
+    int nfds = 2 + evdev_count;
+
+    fds[0].fd = wl_display_get_fd(wl.dpy);
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+    fds[1].fd = cursor_timer_fd(&cursor);
+    fds[1].events = POLLIN;
+    fds[1].revents = 0;
+
+    for (int i = 0; i < evdev_count; i++) {
+        fds[2 + i].fd = evdev_input_fd_at(i);
+        fds[2 + i].events = POLLIN;
+        fds[2 + i].revents = 0;
+    }
+
+    int ret = poll(fds, nfds, -1);
+    if (ret < 0) {
+        wl_display_cancel_read(wl.dpy);
+        return errno == EINTR;
+    }
+
+    if (fds[0].revents & POLLIN) {
+        if (wl_display_read_events(wl.dpy) < 0)
+            return 0;
+    } else {
+        wl_display_cancel_read(wl.dpy);
+        if (fds[0].revents & (POLLERR | POLLHUP))
+            return 0;
+    }
+
+    if (wl_display_dispatch_pending(wl.dpy) < 0)
+        return 0;
+
+    if (fds[1].revents & POLLIN)
+        cursor_handle_timer(&cursor);
+
+    for (int i = 0; i < evdev_count; i++) {
+        if (fds[2 + i].revents & (POLLIN | POLLERR | POLLHUP))
+            evdev_input_handle(i, evdev_key_handler, NULL);
+    }
+
+    if (wl_display_flush(wl.dpy) < 0 && errno != EAGAIN)
+        return 0;
+
+    return 1;
 }
 
 int main(int argc, char **argv)
@@ -1074,21 +1329,34 @@ int main(int argc, char **argv)
         fprintf(stderr, "Try '%s --help' for more information.\n", argv[0]);
         return 1;
     }
-    
-    load_config();
-    
+
+    if (instance_lock_acquire() < 0)
+        return 1;
+
+    load_config(&config);
+
     signal(SIGINT, SIG_DFL);
     signal(SIGTERM, SIG_DFL);
 
     wl.dpy = wl_display_connect(NULL);
-    if (!wl.dpy) return 1;
+    if (!wl.dpy) {
+        fprintf(stderr, "Error: cannot connect to a Wayland compositor\n");
+        return 1;
+    }
 
     /* Step 1: Collect all global objects */
     wl.registry = wl_display_get_registry(wl.dpy);
     wl_registry_add_listener(wl.registry, &registry_listener, &wl);
     wl_display_roundtrip(wl.dpy);
 
-    if (!wl.compositor || !wl.shm || !wl.layer_shell) return 1;
+    if (!wl.compositor || !wl.shm || !wl.layer_shell) {
+        fprintf(stderr, "Error: compositor is missing required Wayland globals\n");
+        return 1;
+    }
+    if (!wl.seat || !wl.ptr_mgr) {
+        fprintf(stderr, "Error: compositor does not support wlr-virtual-pointer\n");
+        return 1;
+    }
 
     /* Error if no screens found */
     if (nr_screens == 0) {
@@ -1106,78 +1374,115 @@ int main(int argc, char **argv)
         }
     }
     wl_display_roundtrip(wl.dpy);
-    
-    /* Step 3: Calculate global surface size (combined area of all screens) */
-    global_origin_x = 0;
-    global_origin_y = 0;
-    for (int i = 0; i < nr_screens; i++) {
+
+    /* Step 3: Calculate the combined layout bounding box. */
+    global_origin_x = screens[0].x;
+    global_origin_y = screens[0].y;
+    int max_x = screens[0].x + screens[0].w;
+    int max_y = screens[0].y + screens[0].h;
+
+    for (int i = 1; i < nr_screens; i++) {
         if (screens[i].x < global_origin_x) global_origin_x = screens[i].x;
         if (screens[i].y < global_origin_y) global_origin_y = screens[i].y;
-    }
-    
-    for (int i = 0; i < nr_screens; i++) {
+
         int right = screens[i].x + screens[i].w;
         int bottom = screens[i].y + screens[i].h;
-        if (right > global_surface_w) global_surface_w = right;
-        if (bottom > global_surface_h) global_surface_h = bottom;
+        if (right > max_x) max_x = right;
+        if (bottom > max_y) max_y = bottom;
     }
-    
-    /* Adjust surface size if negative coordinates exist */
-    if (global_origin_x < 0) global_surface_w += -global_origin_x;
-    if (global_origin_y < 0) global_surface_h += -global_origin_y;
+
+    global_surface_w = max_x - global_origin_x;
+    global_surface_h = max_y - global_origin_y;
+    if (global_surface_w <= 0 || global_surface_h <= 0) {
+        fprintf(stderr, "Error: invalid output layout geometry\n");
+        return 1;
+    }
 
     screen = &screens[0];
     current_screen_index = 0;
 
-    if (wl.seat) {
-        pointer = wl_seat_get_pointer(wl.seat);
-        if (pointer) {
-            wl_pointer_add_listener(pointer, &pointer_listener, NULL);
-        }
-        
-        struct wl_keyboard *keyboard = wl_seat_get_keyboard(wl.seat);
-        if (keyboard) wl_keyboard_add_listener(keyboard, &keyboard_listener, NULL);
+    build_unique_chars();
+    if (unique_len < nr_screens) {
+        fprintf(stderr, "Error: hint_chars must contain at least %d unique characters\n",
+                nr_screens);
+        return 1;
     }
 
-    if (init_shm() < 0) return 1;
+    wl.ptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(wl.ptr_mgr, wl.seat);
+    if (!wl.ptr) {
+        fprintf(stderr, "Error: failed to create virtual pointer\n");
+        return 1;
+    }
+
+    if (cursor_init(&cursor, wl.ptr, &config, global_origin_x, global_origin_y,
+                    global_surface_w, global_surface_h) < 0) {
+        fprintf(stderr, "Warning: key repeat is unavailable (timerfd failed)\n");
+    }
+
+    evdev_input_check_permissions();
+    evdev_input_init();
 
     xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (!xkb_ctx) return 1;
+    if (!xkb_ctx) {
+        fprintf(stderr, "Error: failed to create xkb context\n");
+        return 1;
+    }
+
+    pointer = wl_seat_get_pointer(wl.seat);
+    if (pointer)
+        wl_pointer_add_listener(pointer, &pointer_listener, NULL);
+
+    keyboard = wl_seat_get_keyboard(wl.seat);
+    if (keyboard)
+        wl_keyboard_add_listener(keyboard, &keyboard_listener, NULL);
+
+    if (init_shm() < 0) return 1;
 
     if (create_layer_surfaces() < 0) return 1;
 
     while (!layer_configured && wl_display_dispatch(wl.dpy) != -1) {}
+    if (!layer_configured) {
+        fprintf(stderr, "Error: layer surfaces were not configured\n");
+        return 1;
+    }
 
     generate_hints();
     render_hints();
 
-    fprintf(stderr, "Hint mode started. Type to filter, ESC to cancel.\n");
+    fprintf(stderr, "Hint mode started. Type to filter. Press Escape to exit.\n");
 
-    while (running && wl_display_dispatch(wl.dpy) != -1) {}
+    while (running && dispatch_events()) {}
 
-    if (selection_made) {
-        nr_matched = 0;
-        render_hints();
-        wl_display_roundtrip(wl.dpy);
-        move_mouse(selected_x, selected_y);
-if (on_exit_cmd[0] != '\0') {
-            char cmd[256];
-            expand_cmd(on_exit_cmd, cmd, sizeof(cmd), selected_x, selected_y);
-            int __attribute__((unused)) _res = system(cmd);
-        }
-    }
+    evdev_input_destroy();
+    cursor_destroy(&cursor);
+    if (wl.dpy)
+        wl_display_flush(wl.dpy);
+    if (wl.ptr)
+        zwlr_virtual_pointer_v1_destroy(wl.ptr);
 
     for (int i = 0; i < nr_screens; i++) {
-        if (screens[i].wl_surface) wl_surface_destroy(screens[i].wl_surface);
-        if (screens[i].wl_pool) wl_shm_pool_destroy(screens[i].wl_pool);
+        if (screens[i].layer_surface)
+            zwlr_layer_surface_v1_destroy(screens[i].layer_surface);
+        if (screens[i].xdg_output)
+            zxdg_output_v1_destroy(screens[i].xdg_output);
+        if (screens[i].wl_surface)
+            wl_surface_destroy(screens[i].wl_surface);
+        if (screens[i].wl_pool)
+            wl_shm_pool_destroy(screens[i].wl_pool);
+        if (screens[i].wl_output)
+            wl_output_destroy(screens[i].wl_output);
         if (screens[i].data && screens[i].data != MAP_FAILED) {
             munmap(screens[i].data, screens[i].w * screens[i].h * 4);
         }
     }
-    if (xkb_state) xkb_state_unref(xkb_state);
-    if (xkb_ctx) xkb_context_unref(xkb_ctx);
+    if (keyboard) wl_keyboard_release(keyboard);
     if (pointer) wl_pointer_release(pointer);
+    if (wl.ptr_mgr) zwlr_virtual_pointer_manager_v1_destroy(wl.ptr_mgr);
+    if (xkb_state) xkb_state_unref(xkb_state);
+    if (xkb_keymap) xkb_keymap_unref(xkb_keymap);
+    if (xkb_ctx) xkb_context_unref(xkb_ctx);
     wl_display_disconnect(wl.dpy);
+    instance_lock_release();
 
     return 0;
 }
