@@ -2,6 +2,7 @@
 bin/
 src/*.o
 *.o
+assets/*.AppImage
 
 # Executables
 hyprwarp

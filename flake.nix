@@ -12,7 +12,7 @@
       {
         packages.default = pkgs.stdenv.mkDerivation {
           pname = "hyprwarp";
-          version = "2.0.0";
+          version = "2.0.1";
           src = ./.;
           buildInputs = with pkgs; [
             wayland

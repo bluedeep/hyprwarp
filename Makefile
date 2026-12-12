@@ -1,6 +1,6 @@
 PREFIX ?= /usr/local
 
-VERSION = 2.0.0
+VERSION = 2.0.1
 
 CC = gcc
 CFLAGS = -g -Wall -Wextra -pedantic -std=c99 -O2
